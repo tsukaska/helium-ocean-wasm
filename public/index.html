@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Helium Ocean WASM</title>
+  <style>
+    :root {
+      --glass: rgba(10, 16, 26, 0.56);
+      --glass-border: rgba(255, 255, 255, 0.14);
+      --glass-hover: rgba(16, 24, 38, 0.74);
+      --text: rgba(242, 246, 252, 0.94);
+      --muted: rgba(200, 214, 232, 0.68);
+      --accent: #f4a460;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      overflow: hidden;
+      background: #050a14;
+      color: var(--text);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    canvas#ocean {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: grab;
+    }
+    canvas#ocean:active { cursor: grabbing; }
+
+    /* Glassmorphic base */
+    .glass {
+      background: var(--glass);
+      backdrop-filter: blur(16px) saturate(140%);
+      -webkit-backdrop-filter: blur(16px) saturate(140%);
+      border: 1px solid var(--glass-border);
+      border-radius: 14px;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.36);
+    }
+
+    /* Bottom-left telemetry pill */
+    #telemetry {
+      position: fixed;
+      left: 16px;
+      bottom: 16px;
+      z-index: 20;
+      padding: 8px 13px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      letter-spacing: 0.01em;
+      cursor: pointer;
+      user-select: none;
+      transition: opacity 0.45s ease, background 0.2s ease, transform 0.2s ease;
+    }
+    #telemetry:hover { background: var(--glass-hover); }
+    #telemetry.idle { opacity: 0.35; }
+    #telemetry.idle:hover { opacity: 1; }
+    #telemetry-compact { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+    .dot {
+      width: 6px; height: 6px; border-radius: 50%;
+      background: #4ade80;
+      box-shadow: 0 0 8px rgba(74, 222, 128, 0.75);
+    }
+    #telemetry-expanded {
+      display: none;
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid rgba(255, 255, 255, 0.1);
+      font-size: 11px;
+      line-height: 1.65;
+      color: var(--muted);
+      min-width: 280px;
+    }
+    #telemetry.open #telemetry-expanded { display: block; }
+    #telemetry-expanded strong { color: var(--text); font-weight: 500; }
+    .inspect-btn {
+      margin-top: 8px;
+      width: 100%;
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .inspect-btn:hover { background: rgba(255, 255, 255, 0.16); }
+
+    /* Top-right collapsible controls drawer */
+    #controls-wrap {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      z-index: 25;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 8px;
+    }
+    #controls-toggle {
+      padding: 8px 14px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      transition: background 0.2s ease, opacity 0.45s ease;
+    }
+    #controls-toggle:hover { background: var(--glass-hover); }
+    #controls-panel {
+      width: 274px;
+      max-height: calc(100vh - 76px);
+      overflow-y: auto;
+      padding: 14px;
+      display: none;
+      flex-direction: column;
+      gap: 12px;
+    }
+    #controls-wrap.open #controls-panel { display: flex; }
+
+    .section-label {
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .presets-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    .preset-btn {
+      padding: 7px 8px;
+      border-radius: 9px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--muted);
+      font-size: 11px;
+      line-height: 1.25;
+      text-align: left;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .preset-btn:hover { background: rgba(255, 255, 255, 0.12); color: var(--text); }
+    .preset-btn.active {
+      border-color: rgba(244, 164, 96, 0.65);
+      background: rgba(244, 164, 96, 0.18);
+      color: var(--text);
+    }
+
+    .slider-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .slider-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11.5px;
+    }
+    .slider-val {
+      font-family: var(--mono);
+      color: var(--muted);
+      font-size: 11px;
+    }
+    input[type="range"] {
+      -webkit-appearance: none;
+      width: 100%;
+      height: 4px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.16);
+      outline: none;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 13px; height: 13px;
+      border-radius: 50%;
+      background: #fff;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+      cursor: pointer;
+    }
+
+    .cam-toggle {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    .cam-btn {
+      padding: 7px 8px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--muted);
+      font-size: 11.5px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .cam-btn.active {
+      border-color: rgba(125, 211, 252, 0.65);
+      background: rgba(125, 211, 252, 0.18);
+      color: var(--text);
+    }
+
+    .hint {
+      font-size: 10.5px;
+      color: var(--muted);
+      line-height: 1.4;
+      opacity: 0.8;
+    }
+
+    /* WASM Binary Inspector Modal */
+    #inspector-modal {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(4, 8, 16, 0.72);
+      backdrop-filter: blur(8px);
+      padding: 20px;
+    }
+    #inspector-modal.open { display: flex; }
+    .modal-card {
+      width: min(760px, 95vw);
+      max-height: 84vh;
+      display: flex;
+      flex-direction: column;
+      padding: 18px 20px;
+      gap: 12px;
+    }
+    .modal-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .modal-head h2 { font-size: 15px; font-weight: 600; }
+    .close-btn {
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 4px 10px;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    .modal-body {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+    table.sec-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    table.sec-table th, table.sec-table td {
+      padding: 6px 8px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      text-align: left;
+    }
+    table.sec-table th { color: var(--muted); font-weight: 500; }
+    pre.hexdump {
+      background: rgba(0, 0, 0, 0.36);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 10px;
+      padding: 10px 12px;
+      overflow-x: auto;
+      line-height: 1.5;
+      font-size: 10.5px;
+      color: rgba(210, 226, 246, 0.9);
+    }
+
+    /* Fallback error screen */
+    #fallback {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at 50% 40%, #10203a, #050a14);
+      padding: 24px;
+      text-align: center;
+    }
+    #fallback.show { display: flex; }
+    #fallback .glass { max-width: 440px; padding: 24px; }
+    #fallback h1 { font-size: 18px; margin-bottom: 10px; }
+    #fallback p { font-size: 13px; color: var(--muted); line-height: 1.55; }
+  </style>
+</head>
+<body>
+  <canvas id="ocean"></canvas>
+
+  <div id="telemetry" class="glass" title="Click to expand telemetry">
+    <div id="telemetry-compact">
+      <span class="dot"></span>
+      <span id="tele-wasm">4.7 KB wasm</span>
+      <span>·</span>
+      <span id="tele-fps">-- fps</span>
+    </div>
+    <div id="telemetry-expanded">
+      <div id="tele-detail">Loading...</div>
+      <button id="open-inspector" class="inspect-btn" type="button">Inspect ocean.wasm Binary</button>
+    </div>
+  </div>
+
+  <div id="controls-wrap">
+    <button id="controls-toggle" class="glass" type="button">
+      <span>Controls</span>
+    </button>
+    <div id="controls-panel" class="glass">
+      <div>
+        <div class="section-label">Presets</div>
+        <div class="presets-grid">
+          <button class="preset-btn active" data-preset="golden" type="button" style="grid-column: span 2;">Pacific Golden Hour</button>
+          <button class="preset-btn" data-preset="mist" type="button">North Pacific<br />Mist</button>
+          <button class="preset-btn" data-preset="gale" type="button">North Atlantic<br />Gale</button>
+          <button class="preset-btn" data-preset="caribbean" type="button">Caribbean<br />Glass</button>
+          <button class="preset-btn" data-preset="midnight" type="button">Midnight<br />Biolum.</button>
+        </div>
+      </div>
+
+      <div class="slider-row">
+        <div class="slider-head"><span>Wind Speed</span><span class="slider-val" id="val-wind">11.5 m/s</span></div>
+        <input id="sl-wind" type="range" min="2" max="32" step="0.5" value="11.5" />
+      </div>
+
+      <div class="slider-row">
+        <div class="slider-head"><span>Choppiness</span><span class="slider-val" id="val-chop">1.38</span></div>
+        <input id="sl-chop" type="range" min="0" max="2" step="0.05" value="1.38" />
+      </div>
+
+      <div class="slider-row">
+        <div class="slider-head"><span>Sun Elevation</span><span class="slider-val" id="val-elev">8.5 deg</span></div>
+        <input id="sl-elev" type="range" min="-12" max="75" step="0.5" value="8.5" />
+      </div>
+
+      <div class="slider-row">
+        <div class="slider-head"><span>Sun Azimuth</span><span class="slider-val" id="val-azim">22 deg</span></div>
+        <input id="sl-azim" type="range" min="0" max="360" step="1" value="22" />
+      </div>
+
+      <div class="slider-row">
+        <div class="slider-head"><span>Time Scale</span><span class="slider-val" id="val-speed">1.00x</span></div>
+        <input id="sl-speed" type="range" min="0" max="2.5" step="0.05" value="1" />
+      </div>
+
+      <div>
+        <div class="section-label">Camera Mode</div>
+        <div class="cam-toggle">
+          <button id="cam-orbit" class="cam-btn active" type="button">Free Orbit</button>
+          <button id="cam-boat" class="cam-btn" type="button">Boat Deck</button>
+        </div>
+      </div>
+
+      <div class="hint">Drag to orbit · Scroll to zoom · WASD to move · Space to pause</div>
+    </div>
+  </div>
+
+  <div id="inspector-modal">
+    <div class="modal-card glass">
+      <div class="modal-head">
+        <h2>WASM Binary Inspector (ocean.wasm)</h2>
+        <button id="close-inspector" class="close-btn" type="button">Close</button>
+      </div>
+      <div class="modal-body">
+        <div id="inspector-meta"></div>
+        <table class="sec-table">
+          <thead><tr><th>ID</th><th>Section</th><th>Size</th><th>Offset</th></tr></thead>
+          <tbody id="inspector-sections"></tbody>
+        </table>
+        <div>
+          <div class="section-label">Raw Hex Dump (first 512 bytes)</div>
+          <pre id="inspector-hex" class="hexdump"></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="fallback">
+    <div class="glass">
+      <h1>WebGPU Unavailable</h1>
+      <p id="fallback-msg">This ocean simulator requires WebGPU with SIMD128 WebAssembly. Open in a recent version of Chrome, Edge, or Safari with hardware acceleration enabled.</p>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

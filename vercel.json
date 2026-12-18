@@ -1,0 +1,20 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "buildCommand": "",
+  "outputDirectory": "public",
+  "headers": [
+    {
+      "source": "/ocean.wasm",
+      "headers": [
+        { "key": "Content-Type", "value": "application/wasm" }
+      ]
+    },
+    {
+      "source": "/ocean.wgsl",
+      "headers": [
+        { "key": "Content-Type", "value": "text/wgsl; charset=utf-8" }
+      ]
+    }
+  ]
+}

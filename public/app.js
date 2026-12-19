@@ -1,4 +1,5 @@
-// Zero-dependency WebGPU + hand-written WASM SIMD128 Ocean Simulator (Photorealistic Edition)
+// Zero-dependency WebGPU (+ automatic WebGL2 fallback) + hand-written WASM SIMD128 Ocean Simulator
+import { createWebGL2Renderer, mat4PerspectiveGL } from './ocean-webgl2.js';
 
 const SECTION_NAMES = {
   0: 'Custom', 1: 'Type', 2: 'Import', 3: 'Function', 4: 'Table',
@@ -171,29 +172,166 @@ function showFallback(msg) {
   document.getElementById('fallback').classList.add('show');
 }
 
-async function main() {
+async function createWebGPURenderer(canvas, N, verts, indices, cascadeViews) {
   if (!navigator.gpu) {
-    showFallback('Your browser does not expose WebGPU. Try a recent version of Chrome, Edge, or Safari.');
-    return;
+    throw new Error('WebGPU API unavailable.');
   }
-
-  const canvas = document.getElementById('ocean');
-  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  const wgslRes = await fetch('./ocean.wgsl');
+  if (!wgslRes.ok) {
+    throw new Error(`Failed to fetch ocean.wgsl (HTTP ${wgslRes.status}).`);
+  }
+  const wgslCode = await wgslRes.text();
+  const adapterPrefs = [
+    { powerPreference: 'high-performance' },
+    undefined,
+    { powerPreference: 'low-power' },
+  ];
+  let adapter = null;
+  for (const opts of adapterPrefs) {
+    try {
+      adapter = opts ? await navigator.gpu.requestAdapter(opts) : await navigator.gpu.requestAdapter();
+    } catch {
+      adapter = null;
+    }
+    if (adapter) break;
+  }
   if (!adapter) {
-    showFallback('No compatible WebGPU adapter was found on this device.');
-    return;
+    throw new Error('No compatible WebGPU adapter was found on this device.');
   }
   const adapterName = (adapter.info && (adapter.info.description || adapter.info.architecture || adapter.info.vendor)) || 'WebGPU GPU';
   const device = await adapter.requestDevice();
   const context = canvas.getContext('webgpu');
+  if (!context) {
+    throw new Error('WebGPU canvas context unavailable.');
+  }
   const format = navigator.gpu.getPreferredCanvasFormat();
 
-  const [wasmRes, wgslRes] = await Promise.all([
-    fetch('./ocean.wasm'),
-    fetch('./ocean.wgsl'),
+  const bytesPerRow = N * 8;
+  const cascadeTex = [0, 1, 2].map(() => device.createTexture({
+    size: [N, N],
+    format: 'rgba16float',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  }));
+  const sampler = device.createSampler({
+    addressModeU: 'repeat',
+    addressModeV: 'repeat',
+    magFilter: 'linear',
+    minFilter: 'linear',
+  });
+
+  const vertBuf = device.createBuffer({
+    size: verts.byteLength,
+    usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(vertBuf, 0, verts);
+
+  const idxBuf = device.createBuffer({
+    size: indices.byteLength,
+    usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(idxBuf, 0, indices);
+
+  const uniformBuf = device.createBuffer({
+    size: 256,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+
+  const shaderMod = device.createShaderModule({ code: wgslCode });
+  const bgl = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 3, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 4, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+    ],
+  });
+  const bindGroup = device.createBindGroup({
+    layout: bgl,
+    entries: [
+      { binding: 0, resource: { buffer: uniformBuf } },
+      { binding: 1, resource: sampler },
+      { binding: 2, resource: cascadeTex[0].createView() },
+      { binding: 3, resource: cascadeTex[1].createView() },
+      { binding: 4, resource: cascadeTex[2].createView() },
+    ],
+  });
+  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+
+  const [skyPipeline, oceanPipeline] = await Promise.all([
+    device.createRenderPipelineAsync({
+      layout: pipelineLayout,
+      vertex: { module: shaderMod, entryPoint: 'vs_sky' },
+      fragment: { module: shaderMod, entryPoint: 'fs_sky', targets: [{ format }] },
+      primitive: { topology: 'triangle-list' },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
+    }),
+    device.createRenderPipelineAsync({
+      layout: pipelineLayout,
+      vertex: {
+        module: shaderMod,
+        entryPoint: 'vs_ocean',
+        buffers: [{ arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }] }],
+      },
+      fragment: { module: shaderMod, entryPoint: 'fs_ocean', targets: [{ format }] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+    }),
   ]);
+
+  let depthTex = null;
+  const texDsts = cascadeTex.map((t) => ({ texture: t }));
+  const dataLayouts = [{ bytesPerRow, rowsPerImage: N }, { bytesPerRow, rowsPerImage: N }, { bytesPerRow, rowsPerImage: N }];
+  const copySize = [N, N, 1];
+  const colorAttach = [{ view: null, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }];
+  const depthAttach = { view: null, depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' };
+  const passDesc = { colorAttachments: colorAttach, depthStencilAttachment: depthAttach };
+  const indexCount = indices.length;
+
+  return {
+    backend: 'WebGPU',
+    adapterName,
+    resize(w, h) {
+      context.configure({ device, format, alphaMode: 'opaque' });
+      if (depthTex) depthTex.destroy();
+      depthTex = device.createTexture({
+        size: [w, h],
+        format: 'depth24plus',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+    },
+    render(uniformData) {
+      for (let c = 0; c < 3; c++) {
+        device.queue.writeTexture(texDsts[c], cascadeViews[c], dataLayouts[c], copySize);
+      }
+      device.queue.writeBuffer(uniformBuf, 0, uniformData);
+      colorAttach[0].view = context.getCurrentTexture().createView();
+      depthAttach.view = depthTex.createView();
+      const enc = device.createCommandEncoder();
+      const pass = enc.beginRenderPass(passDesc);
+      pass.setBindGroup(0, bindGroup);
+      pass.setPipeline(skyPipeline);
+      pass.draw(3);
+      pass.setPipeline(oceanPipeline);
+      pass.setVertexBuffer(0, vertBuf);
+      pass.setIndexBuffer(idxBuf, 'uint32');
+      pass.drawIndexed(indexCount);
+      pass.end();
+      device.queue.submit([enc.finish()]);
+    },
+  };
+}
+
+async function main() {
+  const params = new URLSearchParams(window.location.search);
+  const forceWebGL2 = params.get('backend') === 'webgl2';
+  const canvas = document.getElementById('ocean');
+
+  const wasmRes = await fetch('./ocean.wasm');
+  if (!wasmRes.ok) {
+    throw new Error(`Failed to fetch ocean.wasm (HTTP ${wasmRes.status}).`);
+  }
   const wasmBytes = new Uint8Array(await wasmRes.arrayBuffer());
-  const wgslCode = await wgslRes.text();
 
   const wasmModule = await WebAssembly.compile(wasmBytes);
   const wasmInst = await WebAssembly.instantiate(wasmModule);
@@ -217,19 +355,6 @@ async function main() {
   }
   document.getElementById('inspector-hex').textContent = formatHexDump(wasmBytes, 512);
   document.getElementById('tele-wasm').textContent = `${(wasmBytes.length / 1024).toFixed(1)} KB wasm`;
-
-  // Create 3 rgba16float textures + repeating linear sampler
-  const cascadeTex = [0, 1, 2].map(() => device.createTexture({
-    size: [N, N],
-    format: 'rgba16float',
-    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-  }));
-  const sampler = device.createSampler({
-    addressModeU: 'repeat',
-    addressModeV: 'repeat',
-    magFilter: 'linear',
-    minFilter: 'linear',
-  });
 
   // High-density polar radial ocean mesh (256 angular x 200 radial rings, duplicate seam column)
   const ANG = 256;
@@ -258,69 +383,34 @@ async function main() {
     }
   }
 
-  const vertBuf = device.createBuffer({
-    size: verts.byteLength,
-    usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-  });
-  device.queue.writeBuffer(vertBuf, 0, verts);
-
-  const idxBuf = device.createBuffer({
-    size: indices.byteLength,
-    usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
-  });
-  device.queue.writeBuffer(idxBuf, 0, indices);
-
-  // Uniform buffer (mat4 + mat4 + 8 * vec4 = 256 bytes)
+  let activeCanvas = canvas;
+  let renderer = null;
+  let webgpuErr = null;
+  if (!forceWebGL2) {
+    try {
+      renderer = await createWebGPURenderer(activeCanvas, N, verts, indices, cascadeViews);
+    } catch (err) {
+      webgpuErr = err;
+      console.warn('WebGPU unavailable, falling back to WebGL2:', err);
+      // Replace canvas so a locked 'webgpu' context cannot block getContext('webgl2')
+      const fresh = activeCanvas.cloneNode(false);
+      activeCanvas.replaceWith(fresh);
+      activeCanvas = fresh;
+    }
+  }
+  if (!renderer) {
+    try {
+      renderer = createWebGL2Renderer(activeCanvas, N, ANG, RAD, verts, indices, memory.buffer, cascadePtrs);
+    } catch (glErr) {
+      const reason = webgpuErr ? `${webgpuErr.message} WebGL2 fallback failed: ${glErr.message}` : glErr.message;
+      showFallback(`Neither WebGPU nor WebGL2 could initialize on this device. ${reason}`);
+      return;
+    }
+  }
+  const isGL = renderer.backend === 'WebGL2';
   const uniformData = new Float32Array(64);
-  const uniformBuf = device.createBuffer({
-    size: 256,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
-
-  const shaderMod = device.createShaderModule({ code: wgslCode });
-  const bgl = device.createBindGroupLayout({
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: 3, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: 4, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-    ],
-  });
-  const bindGroup = device.createBindGroup({
-    layout: bgl,
-    entries: [
-      { binding: 0, resource: { buffer: uniformBuf } },
-      { binding: 1, resource: sampler },
-      { binding: 2, resource: cascadeTex[0].createView() },
-      { binding: 3, resource: cascadeTex[1].createView() },
-      { binding: 4, resource: cascadeTex[2].createView() },
-    ],
-  });
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
-
-  const skyPipeline = device.createRenderPipeline({
-    layout: pipelineLayout,
-    vertex: { module: shaderMod, entryPoint: 'vs_sky' },
-    fragment: { module: shaderMod, entryPoint: 'fs_sky', targets: [{ format }] },
-    primitive: { topology: 'triangle-list' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' },
-  });
-
-  const oceanPipeline = device.createRenderPipeline({
-    layout: pipelineLayout,
-    vertex: {
-      module: shaderMod,
-      entryPoint: 'vs_ocean',
-      buffers: [{ arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }] }],
-    },
-    fragment: { module: shaderMod, entryPoint: 'fs_ocean', targets: [{ format }] },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-  });
 
   // Resize handling (target 100% capped native DPR)
-  let depthTex = null;
   let canvasW = 0, canvasH = 0;
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
@@ -328,14 +418,8 @@ async function main() {
     const h = Math.max(1, Math.floor(window.innerHeight * dpr));
     if (w === canvasW && h === canvasH) return;
     canvasW = w; canvasH = h;
-    canvas.width = w; canvas.height = h;
-    context.configure({ device, format, alphaMode: 'opaque' });
-    if (depthTex) depthTex.destroy();
-    depthTex = device.createTexture({
-      size: [w, h],
-      format: 'depth24plus',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT,
-    });
+    activeCanvas.width = w; activeCanvas.height = h;
+    renderer.resize(w, h);
   }
   window.addEventListener('resize', resize);
   resize();
@@ -439,16 +523,16 @@ async function main() {
   });
 
   let dragging = false, lastX = 0, lastY = 0;
-  canvas.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; canvas.setPointerCapture(e.pointerId); });
-  canvas.addEventListener('pointerup', () => { dragging = false; });
-  canvas.addEventListener('pointermove', (e) => {
+  activeCanvas.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; activeCanvas.setPointerCapture(e.pointerId); });
+  activeCanvas.addEventListener('pointerup', () => { dragging = false; });
+  activeCanvas.addEventListener('pointermove', (e) => {
     if (!dragging) return;
     const dx = e.clientX - lastX, dy = e.clientY - lastY;
     lastX = e.clientX; lastY = e.clientY;
     state.yaw -= dx * 0.0045;
     state.pitch = Math.max(-1.1, Math.min(0.75, state.pitch - dy * 0.004));
   });
-  canvas.addEventListener('wheel', (e) => {
+  activeCanvas.addEventListener('wheel', (e) => {
     if (state.camMode === 'orbit') {
       state.camY = Math.max(1.8, Math.min(240.0, state.camY * (e.deltaY > 0 ? 1.1 : 0.91)));
     }
@@ -473,17 +557,11 @@ async function main() {
   window.addEventListener('pointermove', pokeActivity, { passive: true });
   pokeActivity();
 
-  // Pre-allocated matrices & texture descriptors (zero per-frame heap allocations)
+  // Pre-allocated matrices (zero per-frame heap allocations)
   const projMat = new Float32Array(16);
   const viewMat = new Float32Array(16);
   const vpMat = new Float32Array(16);
   const invVpMat = new Float32Array(16);
-  const texDsts = cascadeTex.map((t) => ({ texture: t }));
-  const dataLayouts = [{ bytesPerRow, rowsPerImage: N }, { bytesPerRow, rowsPerImage: N }, { bytesPerRow, rowsPerImage: N }];
-  const copySize = [N, N, 1];
-  const colorAttach = [{ view: null, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }];
-  const depthAttach = { view: null, depthClearValue: 1.0, depthLoadOp: 'clear', depthStoreOp: 'store' };
-  const passDesc = { colorAttachments: colorAttach, depthStencilAttachment: depthAttach };
   const teleFpsEl = document.getElementById('tele-fps');
   const teleDetailEl = document.getElementById('tele-detail');
 
@@ -512,10 +590,6 @@ async function main() {
     const tW0 = performance.now();
     step(simTime, dt, state.foamDecay);
     const wasmMs = performance.now() - tW0;
-
-    for (let c = 0; c < 3; c++) {
-      device.queue.writeTexture(texDsts[c], cascadeViews[c], dataLayouts[c], copySize);
-    }
 
     const fwdX = Math.sin(state.yaw), fwdZ = Math.cos(state.yaw);
     const rgtX = -fwdZ, rgtZ = fwdX;
@@ -550,7 +624,11 @@ async function main() {
     const lookY = ey + Math.sin(pitch) * 20.0;
     const lookZ = state.camZ + Math.cos(state.yaw) * cp * 20.0;
 
-    mat4Perspective(projMat, 0.90, canvasW / canvasH, 0.25, 24000.0);
+    if (isGL) {
+      mat4PerspectiveGL(projMat, 0.90, canvasW / canvasH, 0.25, 24000.0);
+    } else {
+      mat4Perspective(projMat, 0.90, canvasW / canvasH, 0.25, 24000.0);
+    }
     mat4LookAt(viewMat, state.camX, ey, state.camZ, lookX, lookY, lookZ);
     mat4Mul(vpMat, projMat, viewMat);
     mat4Invert(invVpMat, vpMat);
@@ -596,21 +674,7 @@ async function main() {
     uniformData[61] = state.sssScale;
     uniformData[62] = state.cloudContrast;
     uniformData[63] = 0.0;
-    device.queue.writeBuffer(uniformBuf, 0, uniformData);
-
-    colorAttach[0].view = context.getCurrentTexture().createView();
-    depthAttach.view = depthTex.createView();
-    const enc = device.createCommandEncoder();
-    const pass = enc.beginRenderPass(passDesc);
-    pass.setBindGroup(0, bindGroup);
-    pass.setPipeline(skyPipeline);
-    pass.draw(3);
-    pass.setPipeline(oceanPipeline);
-    pass.setVertexBuffer(0, vertBuf);
-    pass.setIndexBuffer(idxBuf, 'uint32');
-    pass.drawIndexed(indices.length);
-    pass.end();
-    device.queue.submit([enc.finish()]);
+    renderer.render(uniformData, vpMat, invVpMat);
 
     wasmMsAccum += wasmMs;
     fpsCount++;
@@ -623,7 +687,7 @@ async function main() {
       teleDetailEl.innerHTML =
         `<strong>${wasmBytes.length.toLocaleString()} B</strong> · 0 compiler · <strong>${fps} fps</strong><br>` +
         `${canvasW}x${canvasH} (${scalePct}%) · wasm <strong>${wMs} ms</strong><br>` +
-        `${adapterName}`;
+        `${renderer.backend} · ${renderer.adapterName}`;
       wasmMsAccum = 0; fpsCount = 0; lastHudUpdate = now;
     }
 

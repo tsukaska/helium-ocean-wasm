@@ -127,7 +127,7 @@ fn sampleAtmosphereBase(dir: vec3<f32>) -> vec3<f32> {
   let mist = u.extra.x;
 
   let dayFactor = smoothstep(-0.08, 0.22, sunY);
-  let nightFactor = smoothstep(0.05, -0.15, sunY);
+  let nightFactor = 1.0 - smoothstep(-0.15, 0.05, sunY);
   let up = max(dir.y, 0.0);
 
   // Spherical-shell path optical depth approximation
@@ -201,7 +201,7 @@ fn sampleSky(dir_in: vec3<f32>, includeDisc: bool) -> vec3<f32> {
   let up = max(dir.y, 0.0);
 
   let dayFactor = smoothstep(-0.08, 0.22, sunY);
-  let nightFactor = smoothstep(0.05, -0.15, sunY);
+  let nightFactor = 1.0 - smoothstep(-0.15, 0.05, sunY);
   let sunCol = sunLightColor(sunY, storm, mist);
 
   var col = sampleAtmosphereBase(dir);
@@ -228,56 +228,75 @@ fn sampleSky(dir_in: vec3<f32>, includeDisc: bool) -> vec3<f32> {
         if (h > 0.995) {
           let f = fract(sp) - 0.5;
           let twinkle = 0.62 + 0.38 * sin(t * (2.0 + h * 11.0) + h * 90.0);
-          let star = smoothstep(0.20, 0.02, length(f)) * twinkle * smoothstep(0.035, 0.28, up) * nightFactor * (1.0 - storm * 0.85);
+          let star = (1.0 - smoothstep(0.02, 0.20, length(f))) * twinkle * smoothstep(0.035, 0.28, up) * nightFactor * (1.0 - storm * 0.85);
           col += vec3<f32>(0.85, 0.92, 1.0) * star * 1.45;
         }
       }
     }
   }
 
-  // Two-layer clouds with Beer-Powder directional sun scattering
+  // Two-layer clouds with Beer-Powder directional sun scattering in sky pass;
+  // fast single-tap fbm3 clouds in water reflections/haze (>2x faster GPU frame rate).
   if (up > 0.012) {
     let lightD = select(sunD, moonDir, nightFactor > 0.5);
     let lightCol = select(sunCol, vec3<f32>(0.42, 0.54, 0.78), nightFactor > 0.5);
     let cosL = dot(dir, lightD);
     let horizonFade = smoothstep(0.012, 0.17, up);
 
-    // Layer 1: High wispy wind-sheared cirrus
-    let cirrusUV = dir.xz / (up + 0.22) * vec2<f32>(1.6, 1.6) - windDir * (t * 0.006);
-    let wPerp = vec2<f32>(-windDir.y, windDir.x);
-    let cirrusStretched = vec2<f32>(dot(cirrusUV, windDir) * 0.55, dot(cirrusUV, wPerp) * 1.9);
-    let cWarp = fbm3(cirrusStretched * 0.9 + vec2<f32>(2.4, -5.1));
-    let cirrusRaw = fbm3(cirrusStretched * 1.4 + cWarp * 0.55);
-    let cirrusAlpha = smoothstep(0.56, 0.86, cirrusRaw) * horizonFade * (0.35 + 0.35 * (1.0 - storm));
-    let cirrusTint = mix(vec3<f32>(0.08, 0.11, 0.18), lightCol * 0.42 + vec3<f32>(0.38, 0.44, 0.52), dayFactor);
-    col = mix(col, cirrusTint, cirrusAlpha * 0.55);
+    if (includeDisc) {
+      // Layer 1: High wispy wind-sheared cirrus
+      let cirrusUV = dir.xz / (up + 0.22) * vec2<f32>(1.6, 1.6) - windDir * (t * 0.006);
+      let wPerp = vec2<f32>(-windDir.y, windDir.x);
+      let cirrusStretched = vec2<f32>(dot(cirrusUV, windDir) * 0.55, dot(cirrusUV, wPerp) * 1.9);
+      let cWarp = fbm3(cirrusStretched * 0.9 + vec2<f32>(2.4, -5.1));
+      let cirrusRaw = fbm3(cirrusStretched * 1.4 + cWarp * 0.55);
+      let cirrusAlpha = smoothstep(0.56, 0.86, cirrusRaw) * horizonFade * (0.35 + 0.35 * (1.0 - storm));
+      let cirrusTint = mix(vec3<f32>(0.08, 0.11, 0.18), lightCol * 0.42 + vec3<f32>(0.38, 0.44, 0.52), dayFactor);
+      col = mix(col, cirrusTint, cirrusAlpha * 0.55);
 
-    // Layer 2: Mid-altitude billowing stratocumulus with Beer-Powder scattering
-    let cloudUV = dir.xz / (up + 0.125) * 1.05 - windDir * (t * 0.013);
-    let baseN = fbm5(cloudUV);
-    let thresh = mix(0.56, 0.28, cloudCover);
-    let density = smoothstep(thresh, thresh + 0.28, baseN);
-    let cloudAlpha = clamp(density * 1.32, 0.0, 1.0) * horizonFade;
+      // Layer 2: Mid-altitude billowing stratocumulus with Beer-Powder scattering
+      let cloudUV = dir.xz / (up + 0.125) * 1.05 - windDir * (t * 0.013);
+      let baseN = fbm5(cloudUV);
+      let thresh = mix(0.56, 0.28, cloudCover);
+      let density = smoothstep(thresh, thresh + 0.28, baseN);
+      let cloudAlpha = clamp(density * 1.32, 0.0, 1.0) * horizonFade;
 
-    if (cloudAlpha > 0.004) {
-      let stepDir = lightD.xz / (max(lightD.y, 0.16) + 0.28) * 0.16;
-      let d1 = smoothstep(thresh, thresh + 0.28, fbm5(cloudUV + stepDir));
-      let d2 = smoothstep(thresh, thresh + 0.28, fbm5(cloudUV + stepDir * 2.4));
-      let tau = (d1 * 1.65 + d2 * 1.10 + density * 0.65) * mix(2.2, 3.8, u.extra.z);
-      // Beer-Powder scattering: rich shadowed undersides + bright warm forward-scattered rims
-      let beer = exp(-tau);
-      let powder = 1.0 - exp(-tau * 2.2);
-      let scatter = mix(beer, beer * powder * 2.2, 0.70);
-      let forward = 0.28 + 1.15 * hgPhase(cosL, 0.72);
+      if (cloudAlpha > 0.004) {
+        let stepDir = lightD.xz / (max(lightD.y, 0.16) + 0.28) * 0.16;
+        let d1 = smoothstep(thresh, thresh + 0.28, fbm5(cloudUV + stepDir));
+        let d2 = smoothstep(thresh, thresh + 0.28, fbm5(cloudUV + stepDir * 2.4));
+        let tau = (d1 * 1.65 + d2 * 1.10 + density * 0.65) * mix(2.2, 3.8, u.extra.z);
+        // Beer-Powder scattering: rich shadowed undersides + bright warm forward-scattered rims
+        let beer = exp(-tau);
+        let powder = 1.0 - exp(-tau * 2.2);
+        let scatter = mix(beer, beer * powder * 2.2, 0.70);
+        let forward = 0.28 + 1.15 * hgPhase(cosL, 0.72);
 
-      let ambSky = mix(vec3<f32>(0.012, 0.018, 0.036), vec3<f32>(0.14, 0.19, 0.28), dayFactor);
-      let ambStorm = mix(ambSky, vec3<f32>(0.075, 0.095, 0.118), storm * 0.75);
-      let cloudRad = ambStorm * mix(0.42, 1.05, 1.0 - density * 0.55)
-                   + lightCol * scatter * forward * 0.44 * (1.0 - storm * 0.52);
-      // Soft atmospheric aerial perspective blends far clouds cleanly into horizon haze
-      let horizonHaze = sampleAtmosphereBase(normalize(vec3<f32>(dir.x, 0.02, dir.z)));
-      let cloudFinal = mix(horizonHaze, cloudRad, smoothstep(0.012, 0.24, up));
-      col = mix(col, cloudFinal, cloudAlpha * 0.94);
+        let ambSky = mix(vec3<f32>(0.012, 0.018, 0.036), vec3<f32>(0.14, 0.19, 0.28), dayFactor);
+        let ambStorm = mix(ambSky, vec3<f32>(0.075, 0.095, 0.118), storm * 0.75);
+        let cloudRad = ambStorm * mix(0.42, 1.05, 1.0 - density * 0.55)
+                     + lightCol * scatter * forward * 0.44 * (1.0 - storm * 0.52);
+        let horizonHaze = sampleAtmosphereBase(normalize(vec3<f32>(dir.x, 0.02, dir.z)));
+        let cloudFinal = mix(horizonHaze, cloudRad, smoothstep(0.012, 0.24, up));
+        col = mix(col, cloudFinal, cloudAlpha * 0.94);
+      }
+    } else {
+      // Fast single-tap cloud reflection for curved/rippled water
+      let cloudUV = dir.xz / (up + 0.125) * 1.05 - windDir * (t * 0.013);
+      let baseN = fbm3(cloudUV);
+      let thresh = mix(0.56, 0.28, cloudCover) - 0.045;
+      let density = smoothstep(thresh, thresh + 0.28, baseN);
+      let cloudAlpha = clamp(density * 1.25, 0.0, 1.0) * horizonFade;
+      if (cloudAlpha > 0.004) {
+        let ambSky = mix(vec3<f32>(0.012, 0.018, 0.036), vec3<f32>(0.14, 0.19, 0.28), dayFactor);
+        let ambStorm = mix(ambSky, vec3<f32>(0.075, 0.095, 0.118), storm * 0.75);
+        let forward = 0.25 + 0.75 * hgPhase(cosL, 0.70);
+        let cloudRad = ambStorm * mix(0.48, 1.02, 1.0 - density * 0.50)
+                     + lightCol * (1.0 - density * 0.55) * forward * 0.26 * (1.0 - storm * 0.52);
+        let horizonHaze = sampleAtmosphereBase(normalize(vec3<f32>(dir.x, 0.02, dir.z)));
+        let cloudFinal = mix(horizonHaze, cloudRad, smoothstep(0.012, 0.24, up));
+        col = mix(col, cloudFinal, cloudAlpha * 0.85);
+      }
     }
   }
 
@@ -448,7 +467,7 @@ fn fs_ocean(in: OceanOut) -> @location(0) vec4<f32> {
   let windNorm = clamp((u.windParams.z - 2.0) / 28.0, 0.0, 1.0);
 
   let dayFactor = smoothstep(-0.08, 0.22, sunY);
-  let nightFactor = smoothstep(0.05, -0.15, sunY);
+  let nightFactor = 1.0 - smoothstep(-0.15, 0.05, sunY);
 
   let uv0 = in.origXZ / u.tileLens.x;
   let uv1 = in.origXZ / u.tileLens.y;
@@ -500,32 +519,41 @@ fn fs_ocean(in: OceanOut) -> @location(0) vec4<f32> {
   let f2 = textureSampleLevel(texC2, sampRepeat, uv2, 0.0).a;
   let rawFoam = clamp((f0 * 0.88 + f1 * 0.72 * (0.35 + 0.65 * w1) + f2 * 0.48 * (0.25 + 0.75 * w2)) * u.tileLens.w, 0.0, 1.35);
 
-  let wFlow = vec2<f32>(dot(in.origXZ, windDir), dot(in.origXZ, windPerp));
-  let warpVec = vec2<f32>(
-    fbm3(wFlow * 0.075 - vec2<f32>(t * 0.04, 0.0)),
-    fbm3(wFlow * 0.075 + vec2<f32>(5.3, -3.7) - vec2<f32>(t * 0.03, 0.0))
-  ) - 0.5;
+  // Early-out foam domain-warp + fbm octaves on non-foaming pixels
+  var subVeil = 0.0;
+  var whitecap = 0.0;
+  var totalFoam = 0.0;
+  var Nf = N;
+  var capFbm = 0.5;
+  var laceMicro = 0.0;
+  if (rawFoam >= 0.01 || crestPinch >= 0.45) {
+    let wFlow = vec2<f32>(dot(in.origXZ, windDir), dot(in.origXZ, windPerp));
+    let warpVec = vec2<f32>(
+      fbm3(wFlow * 0.075 - vec2<f32>(t * 0.04, 0.0)),
+      fbm3(wFlow * 0.075 + vec2<f32>(5.3, -3.7) - vec2<f32>(t * 0.03, 0.0))
+    ) - 0.5;
 
-  // Layer A: subtle aerated seawater veil strictly inside breaking foam zones
-  let subNoise = fbm3(wFlow * 0.36 + warpVec * 1.4 - vec2<f32>(t * 0.09, 0.0));
-  let subVeil = smoothstep(0.18, 0.55, rawFoam) * (0.45 + 0.55 * subNoise);
+    // Layer A: subtle aerated seawater veil strictly inside breaking foam zones
+    let subNoise = fbm3(wFlow * 0.36 + warpVec * 1.4 - vec2<f32>(t * 0.09, 0.0));
+    subVeil = smoothstep(0.18, 0.55, rawFoam) * (0.45 + 0.55 * subNoise);
 
-  // Layer B: thick aerated opaque whitecap foam on actively breaking/steep crests
-  let crestFoam = clamp(rawFoam + max(crestPinch - 0.52, 0.0) * 0.45 * windNorm, 0.0, 1.35);
-  let capFbm = fbm5(wFlow * 0.62 + warpVec * 1.9 - vec2<f32>(t * 0.14, 0.0));
-  let capDetail = valueNoise(wFlow * 3.1 + warpVec * 3.0);
-  let whitecap = smoothstep(0.14, 0.48, crestFoam * (0.55 + 0.78 * capFbm) + capDetail * 0.08);
+    // Layer B: thick aerated opaque whitecap foam on actively breaking/steep crests
+    let crestFoam = clamp(rawFoam + max(crestPinch - 0.52, 0.0) * 0.45 * windNorm, 0.0, 1.35);
+    capFbm = fbm5(wFlow * 0.62 + warpVec * 1.9 - vec2<f32>(t * 0.14, 0.0));
+    let capDetail = valueNoise(wFlow * 3.1 + warpVec * 3.0);
+    whitecap = smoothstep(0.14, 0.48, crestFoam * (0.55 + 0.78 * capFbm) + capDetail * 0.08);
 
-  // Layer C: crisp porous wind-aligned trailing Langmuir lace filaments
-  let laceUV = vec2<f32>(wFlow.x * 0.22 - t * 0.08, wFlow.y * 0.82) + warpVec * 0.95;
-  let laceMain = fbm3(laceUV);
-  let laceMicro = valueNoise(laceUV * 3.4 + vec2<f32>(2.1, -6.3));
-  let laceEroded = smoothstep(0.46, 0.70, laceMain * 0.78 + laceMicro * 0.26);
-  let langmuir = smoothstep(0.06, 0.36, rawFoam) * laceEroded * 0.72;
-  let totalFoam = clamp(whitecap + langmuir * (1.0 - whitecap), 0.0, 1.0);
+    // Layer C: crisp porous wind-aligned trailing Langmuir lace filaments
+    let laceUV = vec2<f32>(wFlow.x * 0.22 - t * 0.08, wFlow.y * 0.82) + warpVec * 0.95;
+    let laceMain = fbm3(laceUV);
+    laceMicro = valueNoise(laceUV * 3.4 + vec2<f32>(2.1, -6.3));
+    let laceEroded = smoothstep(0.46, 0.70, laceMain * 0.78 + laceMicro * 0.26);
+    let langmuir = smoothstep(0.06, 0.36, rawFoam) * laceEroded * 0.72;
+    totalFoam = clamp(whitecap + langmuir * (1.0 - whitecap), 0.0, 1.0);
 
-  // Subtle foam micro-normal perturbation on aerated caps
-  let Nf = normalize(N + vec3<f32>(warpVec.x * 0.22, 0.0, warpVec.y * 0.22) * whitecap);
+    // Subtle foam micro-normal perturbation on aerated caps
+    Nf = normalize(N + vec3<f32>(warpVec.x * 0.22, 0.0, warpVec.y * 0.22) * whitecap);
+  }
   let alphaFoam = mix(alphaEff, 0.55, totalFoam * 0.65);
 
   // 4) Dielectric water Fresnel (F0 = 0.0204)
@@ -593,7 +621,7 @@ fn fs_ocean(in: OceanOut) -> @location(0) vec4<f32> {
   col = mix(col, foamAlbedo, totalFoam * 0.90);
 
   // Subtle bioluminescent cyan glow on breaking crests at night / Midnight preset
-  let bioNight = smoothstep(-0.02, -0.18, sunY);
+  let bioNight = 1.0 - smoothstep(-0.18, -0.02, sunY);
   let bioStrength = max(bioNight * 0.58, u.waterColor.w);
   if (bioStrength > 0.01) {
     let bioPulse = 0.70 + 0.30 * sin(t * 2.2 + in.origXZ.x * 0.14 + in.origXZ.y * 0.11);
